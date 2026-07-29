@@ -5,6 +5,10 @@ Plait synthetic event generator
 Generates a 400-user synthetic cohort and emits realistic PLG product events
 to PostHog's /capture endpoint with backdated timestamps spanning ~45 days.
 
+The companies are real, taken from the Project 5 external-intent output. The
+users, the events and the size bands are synthetic. See the "Company universe"
+section below for why the company list is not invented.
+
 Persona distribution (from build spec):
   - PQL: 15% (60 users)
   - Tire Kicker: 50% (200 users)
@@ -31,6 +35,7 @@ Notes:
   - Random seed is fixed for reproducibility. Change RANDOM_SEED to regenerate.
 """
 
+import csv
 import json
 import os
 import random
@@ -64,30 +69,109 @@ random.seed(RANDOM_SEED)
 # Anchor "now" — events backdate from here
 NOW = datetime.now(timezone.utc)
 
+# Every event carries this. PostHog never forgets anything, so a project that
+# has been generated against more than once holds every cohort at the same
+# time. Without a per-run marker the downstream sync reads all of them at once
+# and resurrects companies from runs you thought you had replaced.
+#
+# Downstream reads the newest value and ignores the rest. Set it explicitly to
+# reproduce or to point the sync at an earlier cohort.
+DATASET_VERSION = os.getenv("PLAIT_DATASET_VERSION", NOW.strftime("%Y%m%dT%H%M%SZ"))
+
 
 # ============================================================
-# Domain pools — used to give synthetic users realistic email domains.
-# These are illustrative, not endorsements. Real domains help PostHog
-# look like real product analytics; you can swap to fictional domains
-# if preferred.
+# Company universe
+#
+# The companies are real. They come from the Project 5 external-intent
+# pipeline, which collects B2B SaaS companies from dated public job posts.
+# The behaviour attached to them below is still entirely synthetic.
+#
+# This used to be three pools of invented domains. That worked in isolation
+# but made this pipeline unjoinable to anything else: Project 5 scores real
+# companies, so an account table full of invented ones had zero overlap with
+# it and the two datasets could never be combined. Seeding from the Project 5
+# output means the account keys match by construction rather than by hope.
+#
+# What is real:      company name, domain, and identity.
+# What is synthetic: every event, every persona, and size_band.
+#
+# size_band in particular is assigned by persona below and says nothing about
+# the actual company. It exists so the scoring logic in 04 has a firmographic
+# input to work with. Do not read it as a claim about a real headcount.
 # ============================================================
-MID_SIZE_DOMAINS = [
-    "northwind.co", "acmegrowth.io", "loomify.com", "pulsestack.io",
-    "harborlytics.com", "tidemark.app", "fernpath.io", "stagecraft.co",
-    "yieldhub.com", "anvilbase.io", "wovenpath.com", "lattice-co.io",
-    "stackline.app", "everleaf.com", "outpostlabs.io", "bluespan.co",
-]
+EXTERNAL_INTENT_CSV = os.getenv(
+    "EXTERNAL_INTENT_CSV",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "plait-external-intent", "data", "output", "accounts_merge_ready.csv"),
+)
 
-ENTERPRISE_DOMAINS = [
-    "globexcorp.com", "meridianholdings.com", "ironforgeenterprises.com",
-    "vertexpharma.com", "atlasretail.com", "summitfinancial.com",
-    "kestrelbank.com", "magnoliahealth.com",
-]
 
-SMALL_COMPANY_DOMAINS = [
-    "twobitstudio.com", "soloventures.io", "tinypress.co", "draftboard.io",
-    "spareclock.com", "kindlinglabs.com", "saplingstack.io", "tinkershop.co",
-]
+# example.com is reserved by RFC 2606 and can never be registered by anyone,
+# so a synthetic address here can never be mistaken for, or collide with, a
+# company's real domain.
+#
+# Not .test, which is also reserved: HubSpot's email validator rejects any
+# address whose TLD is not a real one, so contacts fail to upsert with
+# INVALID_EMAIL. .example and .invalid fail for the same reason. A subdomain
+# of example.com gets the same guarantee with a TLD that validates.
+SYNTHETIC_DOMAIN_SUFFIX = "unresolved.example.com"
+
+
+def load_company_universe(path: str) -> list[dict]:
+    """Every real company from the Project 5 output, including unresolved ones.
+
+    Project 5 leaves `domain` empty where it could not resolve a homepage. Those
+    companies are real and worth having in the CRM — a sales team's account book
+    is not limited to whatever an enrichment pipeline managed to look up.
+
+    This pipeline keys companies on email domain, so they need one. They get a
+    subdomain of example.com built from their account_id. That is deliberately
+    not the company's real domain and cannot be confused for it, which also
+    means it will never match the external table. That is the correct outcome:
+    these are exactly the accounts that belong in the No External Signal state.
+    """
+    if not os.path.exists(path):
+        sys.exit(
+            f"Company universe not found at {path}\n"
+            "This generator seeds from the Project 5 external-intent output.\n"
+            "Set EXTERNAL_INTENT_CSV to the path of accounts_merge_ready.csv."
+        )
+
+    with open(path, newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+
+    universe = []
+    for r in rows:
+        real_domain = (r.get("domain") or "").strip()
+        universe.append({
+            "account_id": r["account_id"],
+            "name": r["company_name"],
+            "domain": real_domain or f"{r['account_id']}.{SYNTHETIC_DOMAIN_SUFFIX}",
+            "domain_is_real": bool(real_domain),
+        })
+
+    if not universe:
+        sys.exit(f"No rows in {path}. Nothing to generate against.")
+
+    unresolved = sum(1 for c in universe if not c["domain_is_real"])
+    print(f"[universe] {len(universe)} real companies loaded from {os.path.basename(path)}")
+    print(f"[universe] {len(universe) - unresolved} with a real domain, "
+          f"{unresolved} with an {SYNTHETIC_DOMAIN_SUFFIX} placeholder "
+          f"(Project 5 found no homepage; these become the No External Signal state)")
+    return universe
+
+
+REAL_COMPANIES = load_company_universe(EXTERNAL_INTENT_CSV)
+_BY_DOMAIN = {c["domain"]: c for c in REAL_COMPANIES}
+ALL_DOMAINS = [c["domain"] for c in REAL_COMPANIES]
+
+# The persona branches below still ask for a pool. There is now one universe
+# rather than three tiers, because the companies are real and we have no real
+# size data to tier them by. Keeping the three names means the persona logic
+# reads the same as before; pretending they differ would be the lie.
+MID_SIZE_DOMAINS = ALL_DOMAINS
+ENTERPRISE_DOMAINS = ALL_DOMAINS
+SMALL_COMPANY_DOMAINS = ALL_DOMAINS
 
 PERSONAL_DOMAINS = ["gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "icloud.com"]
 
@@ -128,11 +212,18 @@ class User:
 # Cohort generation
 # ============================================================
 def make_company(size_band: str, domain_pool: list[str]) -> Company:
+    """Pick a real company and hang a synthetic size_band off it.
+
+    company_id is the Project 5 account_id, not a generated uuid. That matters:
+    a uuid regenerates on every run, so downstream systems see a brand new
+    company each time and nothing can be joined across runs. The slug is stable
+    and is the same key the external-intent pipeline uses.
+    """
     domain = random.choice(domain_pool)
-    name = domain.split(".")[0].replace("-", " ").title()
+    record = _BY_DOMAIN[domain]
     return Company(
-        company_id=f"co_{uuid.uuid4().hex[:10]}",
-        name=name,
+        company_id=record["account_id"],
+        name=record["name"],
         domain=domain,
         size_band=size_band,
     )
@@ -269,6 +360,7 @@ def base_props(user: User) -> dict:
         "account_id": user.company.company_id,
         "user_role": user.user_role,
         "plan": "free",
+        "dataset_version": DATASET_VERSION,
     }
 
 
@@ -326,6 +418,7 @@ def person_identify(user: User) -> dict:
                 "company_name": user.company.name,
                 "company_domain": user.company.domain,
                 "company_size_band": user.company.size_band,
+                "dataset_version": DATASET_VERSION,
             },
             "$insert_id": str(uuid.uuid4()),
         },

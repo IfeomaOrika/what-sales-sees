@@ -137,6 +137,7 @@ SELECT
     count() AS total_events
 FROM events
 WHERE timestamp > now() - INTERVAL 90 DAY
+  AND properties.dataset_version = {dataset_version}
 GROUP BY
     distinct_id, email, name, company_id, company_name, company_domain,
     company_size_band, email_type, signup_source
@@ -144,9 +145,49 @@ LIMIT 10000
 """
 
 
+def resolve_dataset_version() -> str:
+    """Which cohort to read.
+
+    PostHog keeps every event ever sent, so a project generated against more
+    than once holds several cohorts side by side. Reading all of them at once
+    resurrects companies from runs that were meant to be replaced, which is how
+    a 79-company book turns into 131.
+
+    Script 01 stamps every event with a dataset_version. Default behaviour is to
+    read the newest one and ignore the rest. Set PLAIT_DATASET_VERSION to pin an
+    earlier cohort.
+    """
+    pinned = os.getenv("PLAIT_DATASET_VERSION")
+    if pinned:
+        print(f"  dataset_version pinned to {pinned}")
+        return pinned
+
+    rows = posthog_query(
+        "SELECT properties.dataset_version AS v, count() AS n FROM events "
+        "WHERE timestamp > now() - INTERVAL 90 DAY AND v IS NOT NULL "
+        "GROUP BY v ORDER BY v DESC"
+    )
+    if not rows:
+        print("  No dataset_version found on any event.")
+        print("  Re-run 01_generate_events.py — it stamps every event with one.")
+        sys.exit(1)
+
+    newest = rows[0]["v"]
+    if len(rows) > 1:
+        older = ", ".join(f"{r['v']} ({r['n']})" for r in rows[1:])
+        print(f"  {len(rows)} cohorts in this project. Reading {newest} "
+              f"({rows[0]['n']} events). Ignoring: {older}")
+    else:
+        print(f"  dataset_version {newest} ({rows[0]['n']} events)")
+    return newest
+
+
 def fetch_user_aggregates() -> list[dict]:
     print("Querying PostHog for per-user aggregates (HogQL)...")
-    rows = posthog_query(USER_AGGREGATES_QUERY)
+    version = resolve_dataset_version()
+    rows = posthog_query(
+        USER_AGGREGATES_QUERY.replace("{dataset_version}", f"'{version}'")
+    )
     # Filter out rows where person properties didn't resolve (incomplete identify)
     rows = [r for r in rows if r.get("email") and r.get("company_id")]
     print(f"  Returned {len(rows)} users with full identity.")
