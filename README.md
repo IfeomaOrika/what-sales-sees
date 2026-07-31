@@ -13,7 +13,11 @@ Product-led companies collect thousands of product events every day, but raw eve
   - Scores and grades every account
   - Delivers a sales-ready view in HubSpot
     
-Plait, the product this pipeline runs on, is fictional, and the event data is entirely synthetic. Real PLG companies rarely share their product event streams, so I generated a realistic dataset instead.
+Plait, the product this pipeline runs on, is fictional, and the **behaviour** is entirely synthetic. Real PLG companies rarely share their product event streams, so I generated a realistic dataset instead.
+
+**The companies are real.** They come from [plait-external-intent](https://github.com/IfeomaOrika/plait-external-intent), which collects B2B SaaS companies from dated public job posts. This pipeline seeds its account list from that output, so every company name and domain in the CRM belongs to a real business. What's invented is the users, the events, and the firmographic size band.
+
+That split matters more than it looks. These used to be invented companies with invented domains, which was fine in isolation but made the pipeline unjoinable to anything else — an account table full of made-up companies has zero overlap with any real dataset. Seeding from a real company list means the account keys match other pipelines by construction rather than by hope.
 
 Everything downstream of that dataset is real. The pipeline makes real API calls to PostHog and HubSpot, scores accounts using genuine buying signals, and routes them using the same kinds of rules a sales team would use in production.
 
@@ -30,6 +34,8 @@ The end result lives in HubSpot: every account scored, graded A–D, routed to t
 ## How the pipeline works
 ```mermaid
 flowchart TD
+    Z[plait-external-intent<br/>real company list] --> A
+
     A[01_generate_events.py<br/>Generate synthetic events] --> B[PostHog]
 
     B --> C[02_posthog_to_hubspot.py]
@@ -41,9 +47,13 @@ flowchart TD
     E --> F[04_score_and_route.py<br/>Intent scoring & routing]
 
     F --> G[Sales-ready HubSpot CRM]
+
+    G --> H[plait-revenue-warehouse<br/>combined with external intent]
 ```
 
 The four scripts are run in order. Each depends on the previous one's output.
+
+The account table this produces is the internal half of [plait-revenue-warehouse](https://github.com/IfeomaOrika/plait-revenue-warehouse), which combines it with external intent signal into a single account state.
 
 ## The problem it solves
 Every freemium product has the same problem: not everyone who signs up is worth a sales call. Some explore the product out of curiosity, some evaluate it seriously, and some are ready to buy. The challenge is telling the difference.
@@ -67,8 +77,8 @@ I modeled it after a typical product-led SaaS because it naturally produces the 
 
 ## The four scripts
 
-## 01_generate_events.py — synthetic event generator
-Since no real company will hand over their user data, this script plays pretend. It creates 400 fake users, gives each one a personality, and acts out their behavior over 45 days.
+### 01_generate_events.py — synthetic event generator
+Since no real company will hand over their user data, this script plays pretend. It creates 400 fake users at 79 real companies, gives each one a personality, and acts out their behavior over 45 days.
 
 I designed the personas based on the kinds of people who sign up for a SaaS product and used Anthropic’s Claude to write the code that generates their behavior.
 
@@ -86,10 +96,14 @@ I designed the personas based on the kinds of people who sign up for a SaaS prod
 - **The small-company champion (20%)** - loves the product, uses it heavily, but works somewhere too small to pay per-seat. Hot interest but wrong fit.
   
 - **The enterprise evaluator (5%)** - barely uses the product, but reads the security docs and requests a demo. Cold usage but strong fit.
-- 
+
 Roughly 28,000 events got generated and sent to PostHog, backdated so it looks like a month and a half of real activity.
 
 ![PostHog event stream showing product activity](images/posthog-event-stream.png)
+
+**Where the companies come from.** The script reads `accounts_merge_ready.csv` from the external-intent pipeline and uses its company names and domains. 56 of the 79 have a real domain. The other 23 are companies that pipeline found but couldn't resolve a homepage for, so they get a placeholder address under `unresolved.example.com` — a reserved domain that can never belong to anyone. The company is real; the email address obviously isn't, and it can't be mistaken for the company's actual one.
+
+Size band is the one firmographic that's still invented. There's no real headcount data in the source, so it gets assigned by persona. It says nothing about the actual company.
 
 *One thing I'm proud of: the script is safe to re-run. Every event carries a unique ID, so if it crashes halfway (mine did, when my wifi went off), running it again doesn't create duplicates.*
 
@@ -107,7 +121,7 @@ Generate_events.py tells you someone's interest from their behavior. But it does
 
 This script adds context about each company: how many employees, what industry, how much funding, and what tech they use. Then it turns that into a fit score. Basically, are they our kind of customer?
 
-For the lookups, I included live integrations to Apollo, Hunter, and BuiltWith. I couldn't pay for them at this stage, though, and my companies are made up anyway, so the lookups come back empty. 
+For the lookups, I included live integrations to Apollo, Hunter, and BuiltWith. I couldn't pay for them at this stage, so the lookups come back empty. 
 
 When that happens, the script fills in believable details that match each company's personality and tags every record so you can tell what's real, what's partly real, and what's invented.
 
@@ -177,6 +191,24 @@ The numbers were still there, but the format had changed. Script 4 was written t
 
 **Lesson:** If a script rewrites the format of data it later needs to read, run it twice before trusting it.
 
+### PostHog never forgets, and my sync didn't know that
+
+Script 02 read a 90-day window of events with no filter for which run produced them. That's fine the first time. It is not fine the fourth time: every cohort I'd ever generated was still sitting in the project, so the sync read all of them at once and a 79-company account book came back as 131. Companies I thought I'd replaced kept reappearing, and re-running the generator didn't fix it, because re-running was the thing causing it.
+
+**Fix:** Script 01 stamps every event and person with a `dataset_version`. Script 02 asks which versions exist, reads only the newest, and prints what it's ignoring.
+
+**Lesson:** An analytics store is append-only. If you regenerate a dataset, something has to say which generation you meant, or the old ones quietly outvote the new one.
+
+### A `.test` email domain broke every contact
+
+For the companies with no resolvable homepage, I first gave them addresses under `.test` — a TLD reserved by RFC 2606 exactly so it can't be confused with a real one. HubSpot rejected all 1,036 contacts with `INVALID_EMAIL`.
+
+HubSpot's email validator checks the TLD against a list of real ones, and `.test`, `.example` and `.invalid` all fail it.
+
+**Fix:** Use a subdomain of `example.com` instead. Same RFC 2606 guarantee that nobody can ever own it, but the TLD validates.
+
+**Lesson:** "Reserved for testing" and "accepted by a third-party validator" are unrelated properties.
+
 ## Setup
 
 ### Requirements
@@ -184,7 +216,8 @@ The numbers were still there, but the format had changed. Script 4 was written t
 - Python 3.9+
 - A PostHog Cloud account (free tier works)
 - A HubSpot account (free tier works)
-  
+- The [plait-external-intent](https://github.com/IfeomaOrika/plait-external-intent) repo checked out alongside this one, with `data/output/accounts_merge_ready.csv` present. That file is the company list.
+
 Install the only dependency:
 
 ```bash
@@ -204,6 +237,12 @@ export POSTHOG_HOST=https://us.posthog.com
 
 # HubSpot
 export HUBSPOT_TOKEN=pat-...
+
+# Optional. Defaults to ../plait-external-intent/data/output/accounts_merge_ready.csv
+export EXTERNAL_INTENT_CSV=/path/to/accounts_merge_ready.csv
+
+# Optional. Pins the sync to an older cohort instead of reading the newest.
+export PLAIT_DATASET_VERSION=20260729T221809Z
 
 # Optional enrichment APIs (script 03 works without them)
 export APOLLO_API_KEY=...
@@ -226,6 +265,8 @@ PostHog uses two nearly identical hosts:
 
 It took me a painfully long time to figure this one out.
 
+One more thing worth knowing: backdated events go through PostHog's historical-migration queue, which is separate from live ingestion. Script 01 reports "sent successfully" as soon as PostHog accepts the batch, but the events can take a while to become queryable. If script 02 comes back with the previous run's data, that's why — check `SELECT max(timestamp) FROM events` before assuming something is broken.
+
 ### HubSpot custom properties
 
 The pipeline keeps raw behavioral data in PostHog and writes only the derived signals that sales needs into HubSpot.
@@ -240,11 +281,12 @@ The pipeline keeps raw behavioral data in PostHog and writes only the derived si
   
 **Company properties**
 
-- `plait_account_id` (unique)
+- `plait_account_id` (unique — set to the company's email domain)
 - `plait_composite_score`
 - `plait_routing_queue` (PLG_QUEUE / AE_QUEUE / NURTURE / SUPPRESS)
 - `plait_lead_tier` (A / B / C / D)
 - `plait_signal_summary`
+- `plait_enterprise_intent`
   
 You’ll also need a HubSpot Private App token with read/write access to Contacts and Companies.
 
@@ -256,11 +298,11 @@ Each script depends on the output of the previous one, so run them in order:
 source plait_env.sh
 
 # 1. Generate synthetic events into PostHog
-# (Set POSTHOG_HOST=https://us.i.posthog.com)
-python3 01_generate_events.py
+POSTHOG_HOST=https://us.i.posthog.com python3 01_generate_events.py
+
+# Wait for the historical queue to drain before continuing.
 
 # 2. Summarise behaviour and sync it to HubSpot
-# (Set POSTHOG_HOST=https://us.posthog.com)
 python3 02_posthog_to_hubspot.py
 
 # 3. Enrich accounts with company data
