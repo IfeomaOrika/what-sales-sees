@@ -2,9 +2,20 @@
 
 A PLG signal pipeline that turns product usage into sales-ready accounts.
 
-I built a PLG signal pipeline that watches how people use a free product and tells sales which accounts are worth contacting based on that behavior.
+I built a PLG signal pipeline that watches how people use a freemium product and tells sales which accounts are worth contacting based on that behavior.
 
-Product-led companies collect thousands of product events every day, but raw event data isn't something sales teams can act on. This project shows how behavioral data can be turned into qualified accounts by combining product analytics, CRM automation, company enrichment, and lead scoring into a single pipeline.
+## Why This Project Exists
+
+In a product-led SaaS, customers leave behind thousands of product events every day (logging in, inviting teammates, exploring features, or viewing pricing pages). While this data is invaluable, it is rarely useful to sales teams in its raw form.
+
+Sales representatives need to know:
+
+* Which companies are actively engaging with the product?
+* Which accounts are showing buying intent?
+* Which customers are ready for outreach?
+* Why should one account be prioritised over another?
+
+This project bridges the gap between product analytics and customer relationship management (CRM). It transforms raw behavioural data into enriched, prioritised company records that help sales teams focus on the accounts most likely to convert.
 
 ## What it does
   - Captures product usage
@@ -17,13 +28,44 @@ Plait, the product this pipeline runs on, is fictional, and the **behaviour** is
 
 **The companies are real.** They come from [plait-external-intent](https://github.com/IfeomaOrika/plait-external-intent), which collects B2B SaaS companies from dated public job posts. This pipeline seeds its account list from that output, so every company name and domain in the CRM belongs to a real business. What's invented is the users, the events, and the firmographic size band.
 
-That split matters more than it looks. These used to be invented companies with invented domains, which was fine in isolation but made the pipeline unjoinable to anything else — an account table full of made-up companies has zero overlap with any real dataset. Seeding from a real company list means the account keys match other pipelines by construction rather than by hope.
-
-Everything downstream of that dataset is real. The pipeline makes real API calls to PostHog and HubSpot, scores accounts using genuine buying signals, and routes them using the same kinds of rules a sales team would use in production.
-
 The pipeline doesn't treat synthetic data any differently from real data. It simply processes whatever events arrive through the PostHog and HubSpot APIs. I haven't had the opportunity to run it against a real product's event stream yet, but nothing in the implementation depends on the data being synthetic.
 
 >  If you've got a real PLG event stream and want to test this on it, I'd genuinely love to see what breaks.
+
+## Architecture Overview
+
+The pipeline follows the journey of product data from user activity to sales action. Product events are collected from PostHog, transformed into meaningful behavioural signals, enriched with company information, scored for buying intent, and synchronised to HubSpot, where sales teams can act on the results.
+
+```text
+PostHog Product Events
+          │
+          ▼
+Event Processing & Signal Extraction
+          │
+          ▼
+Company Enrichment
+          │
+          ▼
+Intent Scoring
+          │
+          ▼
+HubSpot CRM
+          │
+          ▼
+Sales-Ready Company Records
+```
+
+Each stage of the pipeline has a single responsibility, making the workflow modular, easy to understand, and straightforward to extend.
+
+| Stage                     | Purpose                                                 | Output                               |
+| ------------------------- | ------------------------------------------------------- | ------------------------------------ |
+| **1. Event Collection**   | Retrieve product events from PostHog.                   | Raw event dataset                    |
+| **2. Signal Extraction**  | Convert raw events into meaningful behavioural signals. | Feature usage and engagement metrics |
+| **3. Company Enrichment** | Match users to companies and enrich CRM records.        | Complete company profiles            |
+| **4. Intent Scoring**     | Calculate a buying-intent score based on behaviour.     | Prioritised accounts                 |
+| **5. HubSpot Sync**       | Push enriched records into HubSpot.                     | Sales-ready company records          |
+
+
 
 ## What it produces
 
@@ -55,12 +97,6 @@ The four scripts are run in order. Each depends on the previous one's output.
 
 The account table this produces is the internal half of [plait-revenue-warehouse](https://github.com/IfeomaOrika/plait-revenue-warehouse), which combines it with external intent signal into a single account state.
 
-## The problem it solves
-Every freemium product has the same problem: not everyone who signs up is worth a sales call. Some explore the product out of curiosity, some evaluate it seriously, and some are ready to buy. The challenge is telling the difference.
-
-At the same time, the information needed to make that decision is split across different systems. Product behaviour lives in analytics tools like PostHog, while sales teams work in a CRM such as HubSpot. Without connecting the two, sales either misses promising accounts or spends time chasing the wrong ones.
-
-This pipeline bridges that gap. It captures product behavior, identifies buying signals, enriches each account with company context, scores its sales potential, and delivers a sales-ready view in HubSpot showing who to contact and why.
 
 ## About Plait
 Plait is the fictional product this pipeline runs on. It's a self-serve analytics platform where teams connect data sources, build dashboards, and collaborate with colleagues.
@@ -103,9 +139,9 @@ Roughly 28,000 events got generated and sent to PostHog, backdated so it looks l
 
 **Where the companies come from.** The script reads `accounts_merge_ready.csv` from the external-intent pipeline and uses its company names and domains. 56 of the 79 have a real domain. The other 23 are companies that pipeline found but couldn't resolve a homepage for, so they get a placeholder address under `unresolved.example.com` — a reserved domain that can never belong to anyone. The company is real; the email address obviously isn't, and it can't be mistaken for the company's actual one.
 
-Size band is the one firmographic that's still invented. There's no real headcount data in the source, so it gets assigned by persona. It says nothing about the actual company.
+Size band is the one firmographic that's still invented. There's no real headcount data in the source, so it gets assigned by persona. 
 
-*One thing I'm proud of: the script is safe to re-run. Every event carries a unique ID, so if it crashes halfway (mine did, when my wifi went off), running it again doesn't create duplicates.*
+* One thing I'm proud of: the script is safe to re-run. Every event carries a unique ID, so if it crashes halfway (mine did, when my wifi went off), running it again doesn't create duplicates.*
 
 ### 02_posthog_to_hubspot.py — Pipe it into the CRM
 
